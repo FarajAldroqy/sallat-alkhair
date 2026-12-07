@@ -35,6 +35,8 @@ export interface TransactionCreate {
   payment_method: PaymentMethod | string
   notes?: string
   status?: 'COMPLETED' | 'PENDING' | 'FAILED' | 'PROCESSING'
+  /** Local time as "YYYY-MM-DD HH:mm:ss". Omit to stamp the current time on save. */
+  created_at?: string
 }
 
 export interface TransactionUpdate {

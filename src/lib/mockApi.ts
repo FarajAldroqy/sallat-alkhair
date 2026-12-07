@@ -151,7 +151,7 @@ export function initMockElectronAPI() {
         is_pinned: 0,
         is_archived: 0,
         is_deleted: 0,
-        created_at: new Date().toISOString(),
+        created_at: payload.created_at || new Date().toISOString(),
       }
       saveStoredTransactions([newTx, ...all])
       return newTx

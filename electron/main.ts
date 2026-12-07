@@ -27,6 +27,13 @@ let win: BrowserWindow | null
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let db: any
 
+/** Current local time as "YYYY-MM-DD HH:mm:ss" (the form the UI reads and the edit modal writes) */
+function localTimestamp(): string {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
 function initDatabase() {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const Database = require('better-sqlite3')
@@ -318,12 +325,18 @@ function registerIpcHandlers() {
     payment_method?: string
     notes?: string
     status?: string
+    created_at?: string
   }) => {
     try {
       const paymentMethod = payload.payment_method || 'نقداً'
       const status = payload.status || 'COMPLETED'
       const notes = (payload.notes || '').trim()
       const subtype = payload.subtype || 'REGULAR'
+      // Use the time chosen in the modal; otherwise stamp the current local time
+      const createdAt =
+        typeof payload.created_at === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(payload.created_at)
+          ? payload.created_at
+          : localTimestamp()
       const personName = payload.person_name || ''
       const personNamesStr = payload.person_names ? JSON.stringify(payload.person_names) : ''
       const invoiceItemsStr = payload.invoice_items ? JSON.stringify(payload.invoice_items) : ''
@@ -364,8 +377,8 @@ function registerIpcHandlers() {
       let result: any
       try {
         const stmt = db.prepare(`
-          INSERT INTO transactions (client_name, type, subtype, person_name, person_names, invoice_items, amount_cents, payment_method, status, notes, is_pinned, is_archived, is_deleted)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0)
+          INSERT INTO transactions (client_name, type, subtype, person_name, person_names, invoice_items, amount_cents, payment_method, status, notes, is_pinned, is_archived, is_deleted, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)
         `)
         result = stmt.run(
           payload.client_name,
@@ -377,19 +390,21 @@ function registerIpcHandlers() {
           payload.amount_cents,
           paymentMethod,
           status,
-          notes
+          notes,
+          createdAt
         )
       } catch {
         const stmtFallback = db.prepare(`
-          INSERT INTO transactions (client_name, type, amount_cents, payment_method, status)
-          VALUES (?, ?, ?, ?, ?)
+          INSERT INTO transactions (client_name, type, amount_cents, payment_method, status, created_at)
+          VALUES (?, ?, ?, ?, ?, ?)
         `)
         result = stmtFallback.run(
           payload.client_name,
           payload.type,
           payload.amount_cents,
           paymentMethod,
-          status
+          status,
+          createdAt
         )
       }
 

@@ -21,9 +21,11 @@ import {
   Check,
   Receipt,
   Landmark,
+  Calendar,
+  RotateCcw,
 } from 'lucide-react'
 import type { TransactionCreate, PaymentMethod, InvoiceItem } from '@/types'
-import { cleanAndNormalizeAmount, formatCurrency } from '@/lib/utils'
+import { cleanAndNormalizeAmount, formatCurrency, toDatetimeLocalValue, datetimeLocalToDbTimestamp } from '@/lib/utils'
 import { usePermission } from '@/hooks/usePermission'
 
 interface TransactionModalProps {
@@ -56,6 +58,10 @@ export function TransactionModal({ open, mode, onClose, onSubmit, entities = [] 
   const [notes, setNotes] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+
+  // Transaction date/time: follows the current time until the user changes it
+  const [createdAtInput, setCreatedAtInput] = useState(() => toDatetimeLocalValue())
+  const [dateTouched, setDateTouched] = useState(false)
 
   // Special State: تفريغ من الخزينة (سحب لمصلحة الإدارة العليا)
   const [isTreasuryClearance, setIsTreasuryClearance] = useState(false)
@@ -117,6 +123,22 @@ export function TransactionModal({ open, mode, onClose, onSubmit, entities = [] 
     }
   }, [open, mode])
 
+  // Keep the untouched date field showing the current time while the modal stays open
+  useEffect(() => {
+    if (!open || dateTouched) return
+    const timer = setInterval(() => {
+      if (document.activeElement?.id !== 'modal-created-at') {
+        setCreatedAtInput(toDatetimeLocalValue())
+      }
+    }, 10000)
+    return () => clearInterval(timer)
+  }, [open, dateTouched])
+
+  const resetDateToNow = () => {
+    setCreatedAtInput(toDatetimeLocalValue())
+    setDateTouched(false)
+  }
+
   const reset = () => {
     setClientName(mode === 'DEPOSIT' ? 'منتجع MJS' : '')
     setItemName('')
@@ -125,6 +147,7 @@ export function TransactionModal({ open, mode, onClose, onSubmit, entities = [] 
     setNotes('')
     setError('')
     setLoading(false)
+    resetDateToNow()
     setShowSavedSources(false)
     setNewSourceInput('')
     setSelectedSourceIndex(0)
@@ -320,6 +343,15 @@ export function TransactionModal({ open, mode, onClose, onSubmit, entities = [] 
       return
     }
 
+    // Only a date the user actually changed is sent; otherwise the current time is stamped on save
+    let customCreatedAt: string | undefined
+    if (dateTouched && createdAtInput) {
+      customCreatedAt = datetimeLocalToDbTimestamp(createdAtInput)
+      if (!customCreatedAt) {
+        return setError('يرجى إدخال تاريخ ووقت صحيحين للمعاملة')
+      }
+    }
+
     let payload: TransactionCreate
 
     if (isDeposit) {
@@ -442,6 +474,10 @@ export function TransactionModal({ open, mode, onClose, onSubmit, entities = [] 
         notes: notes.trim(),
         status: 'COMPLETED',
       }
+    }
+
+    if (customCreatedAt) {
+      payload.created_at = customCreatedAt
     }
 
     setLoading(true)
@@ -1024,7 +1060,49 @@ export function TransactionModal({ open, mode, onClose, onSubmit, entities = [] 
             </div>
           </div>
 
-          {/* FIELD 4: سبب الايداع (ملاحظات) / سبب السحب */}
+          {/* FIELD 4: تاريخ وتوقيت المعاملة (الوقت الحالي ما لم يُغيَّر) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <Label htmlFor="modal-created-at" className="text-xs font-semibold text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">
+                <Calendar className="w-3.5 h-3.5 text-zinc-500" />
+                <span>تاريخ وتوقيت المعاملة</span>
+              </Label>
+              {dateTouched ? (
+                <button
+                  type="button"
+                  onClick={resetDateToNow}
+                  className="inline-flex items-center gap-1 text-[10px] font-bold font-arabic text-amber-700 dark:text-amber-300 hover:underline cursor-pointer"
+                  title="إلغاء التاريخ المخصص واعتماد الوقت الحالي"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  <span>العودة للوقت الحالي</span>
+                </button>
+              ) : (
+                <span className="text-[10px] text-zinc-400 font-arabic">
+                  الوقت الحالي — يمكنك تغييره
+                </span>
+              )}
+            </div>
+            <Input
+              id="modal-created-at"
+              type="datetime-local"
+              value={createdAtInput}
+              onChange={(e) => {
+                setCreatedAtInput(e.target.value)
+                setDateTouched(true)
+              }}
+              onBlur={() => {
+                if (!createdAtInput) resetDateToNow()
+              }}
+              className={`bg-white dark:bg-zinc-800 text-xs text-zinc-900 dark:text-zinc-100 rounded-lg font-mono text-right dark:[color-scheme:dark] ${
+                dateTouched
+                  ? 'border-amber-400 dark:border-amber-600 focus-visible:ring-amber-500'
+                  : 'border-zinc-200 dark:border-zinc-700 focus-visible:ring-emerald-500'
+              }`}
+            />
+          </div>
+
+          {/* FIELD 5: سبب الايداع (ملاحظات) / سبب السحب */}
           <div className="space-y-1.5">
             <Label htmlFor="modal-notes" className="text-xs font-semibold text-zinc-700 dark:text-zinc-300 block text-right">
               {isDeposit

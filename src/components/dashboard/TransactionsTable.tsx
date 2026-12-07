@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { useState, useEffect, useLayoutEffect, useCallback, useRef, useMemo } from 'react'
 import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from '@/components/ui/table'
@@ -11,7 +11,7 @@ import {
 } from '@/components/ui/dialog'
 import {
   Eye, Printer, Plus, CheckSquare, Filter,
-  ChevronLeft, ChevronRight, ChevronDown, Pin, Trash2, Archive, FileText, Edit3, Loader2, Download, Receipt, Landmark, MessageCircle,
+  ChevronLeft, ChevronRight, ChevronDown, Pin, Trash2, Archive, FileText, Edit3, Loader2, Download, Receipt, Landmark, MessageCircle, CalendarRange, ChevronsUpDown,
 } from 'lucide-react'
 import { motion, AnimatePresence, LayoutGroup } from 'framer-motion'
 import { formatCurrency, formatDate, filterTransactionsByDate, getSafePersonNames, getSafeInvoiceItems } from '@/lib/utils'
@@ -38,6 +38,8 @@ import { initMockElectronAPI } from '@/lib/mockApi'
 import { exportTransactionsToCsv } from '@/lib/exportUtils'
 
 const PAGE_SIZE = 8
+// Rows added each time the scroll view (all pages in one list) nears its end.
+const SCROLL_BATCH = PAGE_SIZE * 4
 // Upper bound when loading every matching row at once (e.g. for the printed report).
 const ALL_ROWS_LIMIT = 100000
 
@@ -48,6 +50,97 @@ function sortTransactions(items: Transaction[]): Transaction[] {
     if (pinA !== pinB) return pinB - pinA
     return new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
   })
+}
+
+// Rows of the scroll view that are currently inside its viewport, below the sticky header.
+function getVisibleRows(container: HTMLElement): HTMLElement[] {
+  const bounds = container.getBoundingClientRect()
+  const headerHeight = container.querySelector('thead')?.getBoundingClientRect().height ?? 0
+  const top = bounds.top + headerHeight
+  return Array.from(container.querySelectorAll<HTMLElement>('tr[data-tx-date]')).filter((row) => {
+    const rect = row.getBoundingClientRect()
+    return rect.bottom > top + 4 && rect.top < bounds.bottom - 4
+  })
+}
+
+interface TimeRange {
+  from: number
+  to: number
+}
+
+function getTimeRange(dates: (string | undefined)[]): TimeRange | null {
+  const times = dates.map((d) => (d ? new Date(d).getTime() : NaN)).filter((t) => !isNaN(t))
+  if (times.length === 0) return null
+  return { from: Math.min(...times), to: Math.max(...times) }
+}
+
+function formatTimeRange(range: TimeRange): string {
+  const day = new Intl.DateTimeFormat('ar-LY', { year: 'numeric', month: 'long', day: 'numeric' })
+  const time = new Intl.DateTimeFormat('ar-LY', { hour: '2-digit', minute: '2-digit' })
+  const fromDay = day.format(range.from)
+  const toDay = day.format(range.to)
+  if (fromDay !== toDay) return `من ${fromDay} إلى ${toDay}`
+  const fromTime = time.format(range.from)
+  const toTime = time.format(range.to)
+  return fromTime === toTime ? `${fromDay} · ${fromTime}` : `${fromDay} · من ${fromTime} إلى ${toTime}`
+}
+
+// Strip above the table: the oldest and newest date among the transactions on screen.
+// In page mode that is the current page; in scroll mode it follows the scroll position.
+// It keeps its own state so scrolling does not re-render the whole table.
+function VisibleDateRange({
+  rows,
+  scrollMode,
+  containerRef,
+}: {
+  rows: Transaction[]
+  scrollMode: boolean
+  containerRef: React.RefObject<HTMLDivElement>
+}) {
+  const pageRange = useMemo(() => getTimeRange(rows.map((r) => r.created_at)), [rows])
+  const [scrollRange, setScrollRange] = useState<TimeRange | null>(null)
+
+  useEffect(() => {
+    const el = containerRef.current
+    if (!scrollMode || !el) {
+      setScrollRange(null)
+      return
+    }
+    let frame = 0
+    const measure = () => {
+      frame = 0
+      const next = getTimeRange(getVisibleRows(el).map((row) => row.dataset.txDate))
+      setScrollRange((prev) =>
+        prev?.from === next?.from && prev?.to === next?.to ? prev : next
+      )
+    }
+    const schedule = () => {
+      if (!frame) frame = requestAnimationFrame(measure)
+    }
+    measure()
+    el.addEventListener('scroll', schedule, { passive: true })
+    // Row heights change when an invoice is expanded or the window is resized
+    const resizeObserver = new ResizeObserver(schedule)
+    resizeObserver.observe(el)
+    if (el.firstElementChild) resizeObserver.observe(el.firstElementChild)
+    return () => {
+      if (frame) cancelAnimationFrame(frame)
+      el.removeEventListener('scroll', schedule)
+      resizeObserver.disconnect()
+    }
+  }, [scrollMode, containerRef, rows])
+
+  const range = scrollMode ? scrollRange ?? pageRange : pageRange
+
+  return (
+    <div className="flex items-center gap-1.5 px-4 py-2 border-b border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900 font-arabic text-xs">
+      <CalendarRange className="w-3.5 h-3.5 text-zinc-400 dark:text-zinc-500 shrink-0" />
+      <span className="text-zinc-500 dark:text-zinc-400">النطاق الزمني المعروض:</span>
+      <span id="visible-date-range" className="font-bold text-zinc-800 dark:text-zinc-200 ar-num">
+        {range ? formatTimeRange(range) : '—'}
+      </span>
+    </div>
+  )
 }
 
 interface TransactionsTableProps {
@@ -91,8 +184,12 @@ export function TransactionsTable({
   // Newly created deposit/withdrawal camera strobe flash state (~140ms)
   const [newlyCreatedId, setNewlyCreatedId] = useState<number | null>(null)
 
-  // Audio-style pagination range slider toggle state
-  const [isSliderMode, setIsSliderMode] = useState(false)
+  // Scroll view: every page in one vertically scrollable list, loaded in batches
+  const [isScrollMode, setIsScrollMode] = useState(false)
+  const [scrollLimit, setScrollLimit] = useState(SCROLL_BATCH)
+  const scrollContainerRef = useRef<HTMLDivElement>(null)
+  // Row index to bring to the top once the scroll view has loaded that far
+  const pendingScrollIndexRef = useRef<number | null>(null)
   const [expandedInvoiceIds, setExpandedInvoiceIds] = useState<Set<number>>(new Set())
 
   // Transaction creation modal state
@@ -230,12 +327,12 @@ export function TransactionsTable({
       const items = await fetchMatchingTransactions()
       if (items) {
         setTotal(items.length)
-        const start = (page - 1) * PAGE_SIZE
-        setData(items.slice(start, start + PAGE_SIZE))
+        const start = isScrollMode ? 0 : (page - 1) * PAGE_SIZE
+        setData(items.slice(start, start + (isScrollMode ? scrollLimit : PAGE_SIZE)))
       } else {
         const result = await window.electronAPI.getTransactions({
-          page,
-          pageSize: PAGE_SIZE,
+          page: isScrollMode ? 1 : page,
+          pageSize: isScrollMode ? scrollLimit : PAGE_SIZE,
           search: searchValue,
           type: 'ALL',
           status: 'ACTIVE',
@@ -248,13 +345,72 @@ export function TransactionsTable({
     } finally {
       setLoading(false)
     }
-  }, [page, searchValue, fetchMatchingTransactions])
+  }, [page, searchValue, fetchMatchingTransactions, isScrollMode, scrollLimit])
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
   useEffect(() => {
     setPage(1)
+    setScrollLimit(SCROLL_BATCH)
+    pendingScrollIndexRef.current = null
+    scrollContainerRef.current?.scrollTo({ top: 0 })
   }, [searchValue, typeFilter, dateFilter, dashboardFilter, paymentCategory])
+
+  // Double-click on the page indicator: open every page as one scrollable list,
+  // starting at the page that was on screen.
+  const enterScrollMode = () => {
+    pendingScrollIndexRef.current = (page - 1) * PAGE_SIZE
+    setScrollLimit(page * PAGE_SIZE + SCROLL_BATCH)
+    setIsScrollMode(true)
+  }
+
+  // Back to pages, landing on the page that holds the first row on screen
+  const exitScrollMode = () => {
+    const el = scrollContainerRef.current
+    if (el) {
+      const rows = Array.from(el.querySelectorAll<HTMLElement>('tr[data-tx-date]'))
+      const firstVisible = rows.indexOf(getVisibleRows(el)[0])
+      if (firstVisible >= 0) {
+        setPage(Math.min(totalPages, Math.floor(firstVisible / PAGE_SIZE) + 1))
+      }
+      el.scrollTo({ top: 0 })
+    }
+    pendingScrollIndexRef.current = null
+    setIsScrollMode(false)
+  }
+
+  // Scroll view: once enough rows are loaded, jump to the page the user came from
+  useLayoutEffect(() => {
+    const index = pendingScrollIndexRef.current
+    const el = scrollContainerRef.current
+    if (!isScrollMode || index === null || !el) return
+    if (data.length <= index && data.length < total) return // still loading up to that row
+    const rows = el.querySelectorAll<HTMLElement>('tr[data-tx-date]')
+    const row = rows[Math.min(index, rows.length - 1)]
+    const headerHeight = el.querySelector('thead')?.offsetHeight ?? 0
+    // offsetTop is relative to the nearest positioned ancestor, so walk up to the scroll container
+    let rowTop = 0
+    for (let node: HTMLElement | null = row ?? null; node && node !== el; node = node.offsetParent as HTMLElement | null) {
+      rowTop += node.offsetTop
+    }
+    el.scrollTop = row && index > 0 ? rowTop - headerHeight : 0
+    pendingScrollIndexRef.current = null
+  }, [isScrollMode, data, total])
+
+  // Scroll view: load the next batch when the list nears its end
+  useEffect(() => {
+    const el = scrollContainerRef.current
+    if (!isScrollMode || !el) return
+    const loadMoreIfNeeded = () => {
+      if (data.length < scrollLimit || data.length >= total) return // batch pending, or all loaded
+      if (el.scrollTop + el.clientHeight >= el.scrollHeight - 240) {
+        setScrollLimit((limit) => limit + SCROLL_BATCH)
+      }
+    }
+    loadMoreIfNeeded()
+    el.addEventListener('scroll', loadMoreIfNeeded, { passive: true })
+    return () => el.removeEventListener('scroll', loadMoreIfNeeded)
+  }, [isScrollMode, data.length, total, scrollLimit])
 
   useEffect(() => {
     fetchData()
@@ -435,6 +591,7 @@ export function TransactionsTable({
         throw new Error((newTx as any).error)
       }
       setPage(1)
+      scrollContainerRef.current?.scrollTo({ top: 0 })
       await fetchData()
       onStatsRefresh()
 
@@ -828,9 +985,15 @@ export function TransactionsTable({
         {/* Table Container */}
         <Card className="subtle-card rounded-xl p-0 shadow-none border border-zinc-200/80 dark:border-zinc-800 overflow-hidden bg-white dark:bg-zinc-900/90 transition-colors">
           <CardContent className="p-0">
+            <VisibleDateRange rows={data} scrollMode={isScrollMode} containerRef={scrollContainerRef} />
             <div className="overflow-x-auto">
-              <Table dir="rtl" className="w-full border-collapse">
-                <TableHeader>
+              <Table
+                dir="rtl"
+                className="w-full border-collapse"
+                containerRef={scrollContainerRef}
+                containerClassName={isScrollMode ? 'max-h-[65vh] overscroll-contain' : undefined}
+              >
+                <TableHeader className={isScrollMode ? 'sticky top-0 z-20 bg-white dark:bg-zinc-900' : undefined}>
                   <TableRow className="flex items-center w-full px-4 py-3 bg-zinc-50/80 dark:bg-zinc-800/80 hover:bg-zinc-50/80 dark:hover:bg-zinc-800/80 border-b border-zinc-200/80 dark:border-zinc-800 font-arabic text-xs font-bold text-zinc-700 dark:text-zinc-300">
                     {isSelectionMode && (
                       <TableHead className="w-8 text-center p-0 flex items-center justify-center shrink-0 ml-2">
@@ -867,8 +1030,8 @@ export function TransactionsTable({
                   </TableRow>
                 </TableHeader>
 
-                <TableBody key={`page-body-${page}`} className="relative">
-                  {loading ? (
+                <TableBody key={isScrollMode ? 'scroll-body' : `page-body-${page}`} className="relative">
+                  {loading && !(isScrollMode && data.length > 0) ? (
                     Array.from({ length: PAGE_SIZE }).map((_, i) => (
                       <TableRow key={i} className="border-b border-zinc-200/40 dark:border-zinc-800/40">
                         <TableCell colSpan={isSelectionMode ? 8 : 7} className="py-3 px-4">
@@ -899,6 +1062,7 @@ export function TransactionsTable({
                               layout="position"
                               layoutId={`tx-row-${tx.id}`}
                               key={tx.id}
+                              data-tx-date={tx.created_at}
                               initial={{ opacity: 0, y: 15, scale: 0.95 }}
                               animate={
                                 isDeleting || isArchiving
@@ -1263,13 +1427,19 @@ export function TransactionsTable({
             {/* Pagination Footer */}
             <div className="flex items-center justify-between px-4 py-3 bg-white dark:bg-zinc-900 border-t border-zinc-200/80 dark:border-zinc-800 font-arabic">
               <span className="text-xs text-zinc-500 dark:text-zinc-400 ar-num">
-                عرض {data.length > 0 ? (page - 1) * PAGE_SIZE + 1 : 0} إلى{' '}
-                {Math.min(page * PAGE_SIZE, total)} من إجمالي {total} معاملة
+                {isScrollMode ? (
+                  <>عرض كل الصفحات بالتمرير — إجمالي {total} معاملة</>
+                ) : (
+                  <>
+                    عرض {data.length > 0 ? (page - 1) * PAGE_SIZE + 1 : 0} إلى{' '}
+                    {Math.min(page * PAGE_SIZE, total)} من إجمالي {total} معاملة
+                  </>
+                )}
               </span>
 
               <div className="relative h-8 flex items-center justify-end">
                 <AnimatePresence mode="wait">
-                  {!isSliderMode ? (
+                  {!isScrollMode ? (
                     <motion.div
                       key="standard-pagination-controls"
                       initial={{ opacity: 0, y: 10 }}
@@ -1289,10 +1459,11 @@ export function TransactionsTable({
                         <ChevronRight className="w-3.5 h-3.5" />
                       </Button>
 
-                      {/* Double-click page indicator */}
+                      {/* Double-click page indicator: opens all pages as one scrollable list */}
                       <span
-                        onDoubleClick={() => setIsSliderMode(true)}
-                        title="انقر مرتين لتفعيل شريط التمرير الصوتي"
+                        id="page-indicator"
+                        onDoubleClick={enterScrollMode}
+                        title="انقر مرتين لعرض كل الصفحات بالتمرير للأسفل"
                         className="text-xs font-semibold px-2.5 py-1 rounded-md text-zinc-800 dark:text-zinc-200 ar-num hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer select-none transition-colors border border-transparent hover:border-zinc-200 dark:hover:border-zinc-700"
                       >
                         {page} / {totalPages}
@@ -1311,35 +1482,21 @@ export function TransactionsTable({
                     </motion.div>
                   ) : (
                     <motion.div
-                      key="audio-scrub-slider"
+                      key="scroll-mode-indicator"
+                      id="scroll-mode-indicator"
                       initial={{ opacity: 0, y: 10 }}
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: 10 }}
                       transition={{ duration: 0.2 }}
-                      onDoubleClick={() => setIsSliderMode(false)}
-                      title="انقر مرتين للعودة إلى التنقل العادي"
-                      className="relative flex items-center w-52 h-8 px-2.5 bg-zinc-50 dark:bg-zinc-800 rounded-lg border border-zinc-200 dark:border-zinc-700 cursor-pointer select-none group"
+                      onDoubleClick={exitScrollMode}
+                      title="انقر مرتين للعودة إلى التنقل بالصفحات"
+                      className="flex items-center gap-1.5 h-8 px-3 bg-zinc-50 dark:bg-zinc-800 rounded-lg border border-zinc-200 dark:border-zinc-700 text-xs font-semibold text-zinc-700 dark:text-zinc-300 cursor-pointer select-none hover:bg-zinc-100 dark:hover:bg-zinc-700 transition-colors"
                     >
-                      {/* Badge showing "صفحة X من Y" */}
-                      <div className="absolute -top-7 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 text-[10px] font-bold font-arabic shadow-md pointer-events-none whitespace-nowrap ar-num">
-                        صفحة {page} من {totalPages}
-                        <div className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-0 h-0 border-x-4 border-x-transparent border-t-4 border-t-zinc-900 dark:border-t-zinc-100" />
-                      </div>
-
-                      {/* Range Scrub Bar */}
-                      <div className="w-full flex items-center gap-2">
-                        <span className="text-[10px] font-bold text-zinc-400 dark:text-zinc-500 ar-num">1</span>
-                        <input
-                          type="range"
-                          min={1}
-                          max={totalPages}
-                          step={1}
-                          value={page}
-                          onChange={(e) => setPage(Number(e.target.value))}
-                          className="w-full h-1.5 bg-zinc-200 dark:bg-zinc-700 rounded-lg appearance-none cursor-pointer accent-zinc-900 dark:accent-zinc-100 focus:outline-none"
-                        />
-                        <span className="text-[10px] font-bold text-zinc-400 dark:text-zinc-500 ar-num">{totalPages}</span>
-                      </div>
+                      <ChevronsUpDown className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400" />
+                      <span>وضع التمرير</span>
+                      <span className="text-[10px] font-medium text-zinc-400 dark:text-zinc-500">
+                        انقر مرتين للعودة للصفحات
+                      </span>
                     </motion.div>
                   )}
                 </AnimatePresence>

@@ -63,6 +63,19 @@ export function formatDate(dateStr: string, locale = 'ar-LY'): string {
   }
 }
 
+/** Current (or given) local time as a datetime-local input value: "YYYY-MM-DDTHH:mm" */
+export function toDatetimeLocalValue(date: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/** Convert a datetime-local input value to the stored "YYYY-MM-DD HH:mm:ss" form; undefined if invalid */
+export function datetimeLocalToDbTimestamp(value: string): string | undefined {
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::(\d{2}))?/.exec(value)
+  if (!match || isNaN(new Date(value).getTime())) return undefined
+  return `${match[1]} ${match[2]}:${match[3] ?? '00'}`
+}
+
 /** Short number formatter for metric cards with Libyan Dinar ("د.ل") */
 export function formatShort(cents: number): string {
   const amount = cents / 100
